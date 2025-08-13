@@ -1,0 +1,814 @@
+// package.json (no changes)
+{
+  "name": "web-chat-app",
+  "version": "1.0.0",
+  "description": "A one-to-one and group web chat application with Google Authentication.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": "18.x"
+  },
+  "dependencies": {
+    "connect-mongo": "^4.6.0",
+    "cookie-session": "^2.0.0",
+    "dotenv": "^16.0.1",
+    "express": "^4.18.1",
+    "express-session": "^1.17.3",
+    "mongoose": "^6.5.2",
+    "passport": "^0.6.0",
+    "passport-google-oauth20": "^2.0.0",
+    "socket.io": "^4.5.1"
+  }
+}
+```javascript
+// server.js (Updated)
+const express = require('express');
+const http = require('http');
+const socketio = require('socket.io');
+const mongoose = require('mongoose');
+const passport = require('passport');
+const session = require('express-session');
+const MongoStore = require('connect-mongo');
+require('dotenv').config();
+require('./config/passport-setup');
+
+const authRoutes = require('./routes/auth-routes');
+const apiRoutes = require('./routes/api-routes');
+const User = require('./models/User');
+const Message = require('./models/Message');
+const Conversation = require('./models/Conversation');
+
+const app = express();
+const server = http.createServer(app);
+const io = socketio(server);
+
+// --- Database Connection ---
+mongoose.connect(process.env.MONGO_URI, {
+    useNewUrlParser: true,
+    useUnifiedTopology: true,
+}).then(() => console.log('MongoDB connected successfully.'))
+  .catch(err => console.error('MongoDB connection error:', err));
+
+// --- Middleware ---
+app.use(express.json());
+app.use(express.static('public'));
+
+const sessionMiddleware = session({
+    secret: process.env.COOKIE_KEY,
+    resave: false,
+    saveUninitialized: false,
+    store: MongoStore.create({ mongoUrl: process.env.MONGO_URI }),
+    cookie: { maxAge: 24 * 60 * 60 * 1000 }
+});
+app.use(sessionMiddleware);
+
+app.use(passport.initialize());
+app.use(passport.session());
+
+// --- Routes ---
+app.use('/auth', authRoutes);
+app.use('/api', apiRoutes);
+
+app.get('/', (req, res) => {
+    if (req.isAuthenticated()) {
+        res.sendFile(__dirname + '/public/index.html');
+    } else {
+        res.sendFile(__dirname + '/public/login.html');
+    }
+});
+
+// --- Socket.IO Connection ---
+const wrap = middleware => (socket, next) => middleware(socket.request, {}, next);
+io.use(wrap(sessionMiddleware));
+io.use(wrap(passport.initialize()));
+io.use(wrap(passport.session()));
+
+io.use((socket, next) => {
+    if (socket.request.user) {
+        next();
+    } else {
+        next(new Error('unauthorized'));
+    }
+});
+
+io.on('connection', async (socket) => {
+    const user = socket.request.user;
+    console.log(`New client connected: ${socket.id}, User: ${user.displayName}`);
+
+    // Join a room for the user's own ID to receive direct notifications
+    socket.join(user._id.toString());
+    
+    // Join rooms for all conversations the user is a part of
+    const conversations = await Conversation.find({ members: user._id });
+    conversations.forEach(convo => {
+        socket.join(convo._id.toString());
+    });
+
+    socket.on('sendMessage', async ({ conversationId, content }) => {
+        try {
+            const senderId = user._id;
+
+            const message = new Message({
+                sender: senderId,
+                conversationId: conversationId,
+                content: content,
+            });
+            await message.save();
+
+            // Update the lastMessage for the conversation
+            await Conversation.findByIdAndUpdate(conversationId, { lastMessage: message._id });
+            
+            const populatedMessage = await message.populate('sender', 'displayName');
+
+            // Broadcast the message to the conversation room
+            io.to(conversationId).emit('receiveMessage', populatedMessage);
+
+        } catch (error) {
+            console.error('Error sending message:', error);
+            socket.emit('error', 'Failed to send message.');
+        }
+    });
+    
+    // When a new group is created, make relevant users join the new socket room
+    socket.on('joinNewGroup', (conversationId) => {
+        socket.join(conversationId);
+    });
+
+    socket.on('disconnect', () => {
+        console.log(`Client disconnected: ${socket.id}`);
+    });
+});
+
+// --- Server Listening ---
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
+```javascript
+// models/Conversation.js (New File)
+const mongoose = require('mongoose');
+const Schema = mongoose.Schema;
+
+const conversationSchema = new Schema({
+    isGroup: {
+        type: Boolean,
+        default: false
+    },
+    groupName: {
+        type: String,
+        trim: true
+    },
+    members: [{
+        type: Schema.Types.ObjectId,
+        ref: 'user'
+    }],
+    lastMessage: {
+        type: Schema.Types.ObjectId,
+        ref: 'message'
+    },
+    createdBy: {
+        type: Schema.Types.ObjectId,
+        ref: 'user'
+    }
+}, { timestamps: true });
+
+const Conversation = mongoose.model('conversation', conversationSchema);
+
+module.exports = Conversation;
+```javascript
+// models/Message.js (Updated)
+const mongoose = require('mongoose');
+const Schema = mongoose.Schema;
+
+const messageSchema = new Schema({
+    sender: {
+        type: Schema.Types.ObjectId,
+        ref: 'user',
+        required: true
+    },
+    conversationId: {
+        type: Schema.Types.ObjectId,
+        ref: 'conversation',
+        required: true
+    },
+    content: {
+        type: String,
+        required: true
+    }
+}, { timestamps: true });
+
+const Message = mongoose.model('message', messageSchema);
+
+module.exports = Message;
+```javascript
+// routes/api-routes.js (Updated)
+const router = require('express').Router();
+const User = require('../models/User');
+const Message = require('../models/Message');
+const Conversation = require('../models/Conversation');
+
+const authCheck = (req, res, next) => {
+    if (!req.isAuthenticated()) {
+        res.status(401).json({ error: 'Unauthorized' });
+    } else {
+        next();
+    }
+};
+
+router.get('/user', authCheck, (req, res) => {
+    res.json(req.user);
+});
+
+router.get('/users/search', authCheck, async (req, res) => {
+    const searchQuery = req.query.q || '';
+    if (searchQuery.length < 2) {
+        return res.json([]);
+    }
+    try {
+        const users = await User.find({
+            $or: [
+                { displayName: { $regex: searchQuery, $options: 'i' } },
+                { sixDigitId: { $regex: searchQuery } }
+            ],
+            _id: { $ne: req.user._id } // Exclude current user
+        }).limit(10);
+        
+        res.json(users.map(u => ({ _id: u._id, displayName: u.displayName, sixDigitId: u.sixDigitId })));
+    } catch (error) {
+        res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Get all conversations for the logged-in user
+router.get('/conversations', authCheck, async (req, res) => {
+    try {
+        const conversations = await Conversation.find({ members: req.user._id })
+            .populate('members', 'displayName sixDigitId')
+            .populate({
+                path: 'lastMessage',
+                populate: {
+                    path: 'sender',
+                    select: 'displayName'
+                }
+            })
+            .sort({ updatedAt: -1 });
+        res.json(conversations);
+    } catch (error) {
+        res.status(500).json({ message: 'Server error while fetching conversations' });
+    }
+});
+
+// Get messages for a specific conversation
+router.get('/conversations/:id/messages', authCheck, async (req, res) => {
+    try {
+        // Check if user is a member of the conversation
+        const conversation = await Conversation.findOne({ _id: req.params.id, members: req.user._id });
+        if (!conversation) {
+            return res.status(403).json({ message: 'Not authorized to view this conversation' });
+        }
+        
+        const messages = await Message.find({ conversationId: req.params.id })
+            .populate('sender', 'displayName')
+            .sort({ createdAt: 1 });
+        res.json(messages);
+    } catch (error) {
+        res.status(500).json({ message: 'Server error while fetching messages' });
+    }
+});
+
+// Create a new conversation (one-on-one or group)
+router.post('/conversations', authCheck, async (req, res) => {
+    const { memberIds, groupName } = req.body;
+    const allMembers = [...new Set([req.user._id.toString(), ...memberIds])];
+
+    if (allMembers.length < 2) {
+        return res.status(400).json({ message: 'A conversation requires at least two members.' });
+    }
+
+    const isGroup = allMembers.length > 2;
+
+    try {
+        // For one-on-one, check if a conversation already exists
+        if (!isGroup) {
+            const existing = await Conversation.findOne({
+                isGroup: false,
+                members: { $all: allMembers, $size: 2 }
+            });
+            if (existing) {
+                return res.status(200).json(existing);
+            }
+        }
+
+        const newConversation = new Conversation({
+            isGroup,
+            groupName: isGroup ? groupName : undefined,
+            members: allMembers,
+            createdBy: isGroup ? req.user._id : undefined,
+        });
+
+        const savedConversation = await newConversation.save();
+        const populatedConversation = await Conversation.findById(savedConversation._id)
+            .populate('members', 'displayName sixDigitId');
+
+        // Notify all members to join the new socket room
+        // This is an example of how you might signal the frontend.
+        // In our setup, clients join all their rooms on initial connection.
+        // A more robust solution might use sockets to push this update.
+
+        res.status(201).json(populatedConversation);
+    } catch (error) {
+        res.status(500).json({ message: 'Server error while creating conversation' });
+    }
+});
+
+module.exports = router;
+```html
+<!-- public/index.html (Updated) -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Web Chat</title>
+    <link rel="stylesheet" href="[https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.1.1/css/all.min.css](https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.1.1/css/all.min.css)">
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+    <div class="app-container">
+        <header class="app-header">
+            <div class="user-info">
+                <h1>Welcome, <span id="displayName"></span>!</h1>
+                <p>Your ID: <strong id="sixDigitId"></strong></p>
+            </div>
+            <a href="/auth/logout" class="logout-btn">Logout</a>
+        </header>
+
+        <main class="main-content">
+            <div class="sidebar">
+                <div class="sidebar-header">
+                    <h2>Chats</h2>
+                    <button id="createGroupBtn" class="create-group-btn" title="Create new group">
+                        <i class="fas fa-users"></i>
+                    </button>
+                </div>
+                <div class="search-container">
+                    <input type="text" id="chatSearchInput" placeholder="Search chats...">
+                </div>
+                <div id="conversationList" class="conversation-list">
+                    <!-- Conversation items will be injected here -->
+                </div>
+            </div>
+
+            <div class="chat-area" id="chatArea">
+                <div class="chat-placeholder">
+                    <i class="fas fa-comments"></i>
+                    <h2>Select a chat to start messaging</h2>
+                    <p>Create a new group or start a one-on-one chat by finding a user.</p>
+                     <button id="startNewChatBtn" class="start-new-chat-btn">Start a New Chat</button>
+                </div>
+                <div class="chat-window" id="chatWindow" style="display: none;">
+                    <div class="chat-header">
+                        <h3 id="chattingWith"></h3>
+                    </div>
+                    <div class="message-list" id="messageList"></div>
+                    <div class="message-input">
+                        <input type="text" id="messageInput" placeholder="Type a message...">
+                        <button id="sendBtn"><i class="fas fa-paper-plane"></i></button>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Create Group Modal -->
+    <div id="createGroupModal" class="modal">
+        <div class="modal-content">
+            <span class="close-btn">&times;</span>
+            <h2>Create a New Group</h2>
+            <input type="text" id="groupNameInput" placeholder="Enter group name" required>
+            <div class="user-search-box">
+                <input type="text" id="userSearchInput" placeholder="Search users by name or ID...">
+                <div id="userSearchResults"></div>
+            </div>
+            <h3>Group Members</h3>
+            <div id="groupMembers" class="group-members">
+                <!-- Selected members will appear here -->
+            </div>
+            <button id="submitGroupBtn">Create Group</button>
+        </div>
+    </div>
+    
+    <!-- Start New Chat Modal -->
+    <div id="newChatModal" class="modal">
+        <div class="modal-content">
+            <span class="close-btn">&times;</span>
+            <h2>Start a New Chat</h2>
+            <p>Find a user by their name or 6-digit ID to start a one-on-one conversation.</p>
+            <div class="user-search-box">
+                <input type="text" id="oneOnOneSearchInput" placeholder="Search users...">
+                <div id="oneOnOneSearchResults"></div>
+            </div>
+        </div>
+    </div>
+
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/js/client.js"></script>
+</body>
+</html>
+```css
+/* public/css/style.css (Updated) */
+@import url('https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap');
+
+:root {
+    --primary-color: #4a90e2;
+    --secondary-color: #f5f7fa;
+    --text-color: #333;
+    --light-text-color: #888;
+    --border-color: #e0e0e0;
+    --shadow-color: rgba(0, 0, 0, 0.1);
+    --hover-bg: #f0f2f5;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+    font-family: 'Roboto', sans-serif;
+    background-color: var(--secondary-color);
+    color: var(--text-color);
+    line-height: 1.6;
+}
+
+.login-page { display: flex; justify-content: center; align-items: center; height: 100vh; }
+.login-container { text-align: center; background: white; padding: 40px 50px; border-radius: 12px; box-shadow: 0 10px 25px var(--shadow-color); }
+.login-container h1 { margin-bottom: 10px; font-weight: 500; }
+.login-container p { margin-bottom: 30px; color: #666; }
+.login-btn { display: inline-flex; align-items: center; padding: 12px 24px; border: 1px solid var(--border-color); border-radius: 8px; background-color: #fff; color: var(--text-color); text-decoration: none; font-size: 16px; font-weight: 500; transition: background-color 0.3s, box-shadow 0.3s; }
+.login-btn:hover { background-color: #f8f8f8; box-shadow: 0 2px 4px var(--shadow-color); }
+.login-btn img { margin-right: 12px; }
+
+.app-container { display: flex; flex-direction: column; height: 100vh; max-width: 1400px; margin: 0 auto; background: #fff; box-shadow: 0 0 20px var(--shadow-color); }
+.app-header { display: flex; justify-content: space-between; align-items: center; padding: 15px 25px; background-color: var(--primary-color); color: white; box-shadow: 0 2px 5px var(--shadow-color); z-index: 10; }
+.user-info h1 { font-size: 1.4rem; font-weight: 500; }
+.user-info p { font-size: 0.9rem; opacity: 0.9; }
+.logout-btn { padding: 8px 16px; background: white; color: var(--primary-color); text-decoration: none; border-radius: 6px; font-weight: 500; transition: background-color 0.3s, color 0.3s; }
+.logout-btn:hover { background-color: #eef4fd; }
+
+.main-content { display: flex; flex: 1; overflow: hidden; }
+
+/* --- Sidebar --- */
+.sidebar { width: 350px; border-right: 1px solid var(--border-color); display: flex; flex-direction: column; }
+.sidebar-header { display: flex; justify-content: space-between; align-items: center; padding: 20px; border-bottom: 1px solid var(--border-color); }
+.sidebar-header h2 { font-size: 1.5rem; font-weight: 500; }
+.create-group-btn { background: none; border: none; font-size: 1.5rem; color: var(--primary-color); cursor: pointer; transition: color 0.2s; }
+.create-group-btn:hover { color: #3a80d2; }
+.search-container { padding: 10px 20px; border-bottom: 1px solid var(--border-color); }
+#chatSearchInput { width: 100%; padding: 10px; border: 1px solid var(--border-color); border-radius: 20px; outline: none; }
+.conversation-list { flex: 1; overflow-y: auto; }
+.conversation-item { display: flex; align-items: center; padding: 15px 20px; cursor: pointer; border-bottom: 1px solid var(--border-color); transition: background-color 0.2s; }
+.conversation-item:hover, .conversation-item.active { background-color: var(--hover-bg); }
+.convo-avatar { width: 50px; height: 50px; border-radius: 50%; background-color: var(--primary-color); color: white; display: flex; align-items: center; justify-content: center; font-weight: 500; margin-right: 15px; }
+.convo-details { flex: 1; overflow: hidden; }
+.convo-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.convo-last-message { font-size: 0.9rem; color: var(--light-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* --- Chat Area --- */
+.chat-area { flex: 1; display: flex; flex-direction: column; }
+.chat-placeholder { display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100%; text-align: center; color: #aaa; }
+.chat-placeholder i { font-size: 5rem; margin-bottom: 20px; }
+.chat-placeholder h2 { font-weight: 400; }
+.start-new-chat-btn { margin-top: 20px; padding: 10px 20px; background-color: var(--primary-color); color: white; border: none; border-radius: 20px; cursor: pointer; font-size: 1rem; }
+.chat-window { display: flex; flex-direction: column; height: 100%; }
+.chat-header { padding: 15px 20px; border-bottom: 1px solid var(--border-color); background-color: #f9f9f9; }
+.chat-header h3 { font-weight: 500; }
+.message-list { flex: 1; padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+.message { max-width: 70%; padding: 10px 15px; border-radius: 18px; line-height: 1.4; }
+.message-sender-name { font-size: 0.8rem; font-weight: 500; margin-bottom: 4px; color: #666; }
+.message.sent { background-color: var(--primary-color); color: white; align-self: flex-end; border-bottom-right-radius: 4px; }
+.message.received { background-color: #e9ebee; color: var(--text-color); align-self: flex-start; border-bottom-left-radius: 4px; }
+.message.received .message-sender-name { color: var(--primary-color); }
+.message-input { display: flex; padding: 15px; border-top: 1px solid var(--border-color); background: #f9f9f9; }
+#messageInput { flex: 1; padding: 12px; border: 1px solid var(--border-color); border-radius: 20px; outline: none; margin-right: 10px; }
+#sendBtn { width: 50px; height: 50px; border: none; background-color: var(--primary-color); color: white; border-radius: 50%; cursor: pointer; font-size: 1.2rem; transition: background-color 0.3s; }
+#sendBtn:hover { background-color: #3a80d2; }
+
+/* --- Modal --- */
+.modal { display: none; position: fixed; z-index: 100; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.5); }
+.modal-content { background-color: #fefefe; margin: 10% auto; padding: 30px; border: 1px solid #888; width: 80%; max-width: 500px; border-radius: 12px; position: relative; }
+.close-btn { color: #aaa; float: right; font-size: 28px; font-weight: bold; cursor: pointer; }
+.modal-content h2 { margin-bottom: 20px; }
+.modal-content input[type="text"] { width: 100%; padding: 12px; margin-bottom: 15px; border: 1px solid var(--border-color); border-radius: 6px; }
+.user-search-box { position: relative; }
+#userSearchResults, #oneOnOneSearchResults { border: 1px solid var(--border-color); border-top: none; max-height: 150px; overflow-y: auto; }
+.search-result-item { padding: 10px; cursor: pointer; }
+.search-result-item:hover { background-color: var(--hover-bg); }
+.group-members { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; margin-bottom: 20px; padding: 10px; border: 1px solid var(--border-color); min-height: 40px; border-radius: 6px; }
+.member-tag { background-color: var(--primary-color); color: white; padding: 5px 10px; border-radius: 15px; display: flex; align-items: center; gap: 5px; }
+.remove-member-btn { background: none; border: none; color: white; cursor: pointer; font-weight: bold; }
+#submitGroupBtn { width: 100%; padding: 12px; background-color: var(--primary-color); color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 1rem; }
+```javascript
+// public/js/client.js (Updated)
+document.addEventListener('DOMContentLoaded', () => {
+    const socket = io();
+
+    // --- DOM Elements ---
+    const displayNameEl = document.getElementById('displayName');
+    const sixDigitIdEl = document.getElementById('sixDigitId');
+    const conversationListEl = document.getElementById('conversationList');
+    const chatArea = document.getElementById('chatArea');
+    const chatPlaceholder = document.querySelector('.chat-placeholder');
+    const chatWindow = document.getElementById('chatWindow');
+    const chattingWithEl = document.getElementById('chattingWith');
+    const messageList = document.getElementById('messageList');
+    const messageInput = document.getElementById('messageInput');
+    const sendBtn = document.getElementById('sendBtn');
+    
+    // Modals
+    const createGroupModal = document.getElementById('createGroupModal');
+    const newChatModal = document.getElementById('newChatModal');
+    const createGroupBtn = document.getElementById('createGroupBtn');
+    const startNewChatBtn = document.getElementById('startNewChatBtn');
+    const closeBtns = document.querySelectorAll('.close-btn');
+    
+    // Group Creation Elements
+    const groupNameInput = document.getElementById('groupNameInput');
+    const userSearchInput = document.getElementById('userSearchInput');
+    const userSearchResultsEl = document.getElementById('userSearchResults');
+    const groupMembersEl = document.getElementById('groupMembers');
+    const submitGroupBtn = document.getElementById('submitGroupBtn');
+
+    // New Chat Elements
+    const oneOnOneSearchInput = document.getElementById('oneOnOneSearchInput');
+    const oneOnOneSearchResultsEl = document.getElementById('oneOnOneSearchResults');
+
+    // --- App State ---
+    let currentUser = null;
+    let currentConversation = null;
+    let groupMembers = new Map();
+
+    // --- Initial Setup ---
+    fetch('/api/user')
+        .then(res => res.json())
+        .then(user => {
+            if (user && user._id) {
+                currentUser = user;
+                displayNameEl.textContent = user.displayName;
+                sixDigitIdEl.textContent = user.sixDigitId;
+                loadConversations();
+            } else {
+                window.location.href = '/login.html';
+            }
+        });
+
+    // --- Socket.IO Event Listeners ---
+    socket.on('connect', () => console.log('Connected to server'));
+
+    socket.on('receiveMessage', (message) => {
+        // If the message is for the currently open conversation, display it
+        if (currentConversation && message.conversationId === currentConversation._id) {
+            displayMessage(message);
+        }
+        // TODO: Update the conversation list with the new message preview
+        loadConversations(); // Simple way to refresh list
+    });
+
+    // --- Event Handlers ---
+    sendBtn.addEventListener('click', sendMessage);
+    messageInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') sendMessage();
+    });
+
+    // Modal Handling
+    createGroupBtn.addEventListener('click', () => createGroupModal.style.display = 'block');
+    startNewChatBtn.addEventListener('click', () => newChatModal.style.display = 'block');
+    closeBtns.forEach(btn => btn.addEventListener('click', () => {
+        createGroupModal.style.display = 'none';
+        newChatModal.style.display = 'none';
+    }));
+    window.addEventListener('click', (e) => {
+        if (e.target == createGroupModal || e.target == newChatModal) {
+            createGroupModal.style.display = 'none';
+            newChatModal.style.display = 'none';
+        }
+    });
+
+    // Group Creation Logic
+    userSearchInput.addEventListener('input', debounce(handleUserSearch, 300));
+    submitGroupBtn.addEventListener('click', handleCreateGroup);
+    
+    // New Chat Logic
+    oneOnOneSearchInput.addEventListener('input', debounce(handleOneOnOneSearch, 300));
+
+    // --- Core Functions ---
+    function loadConversations() {
+        fetch('/api/conversations')
+            .then(res => res.json())
+            .then(convos => {
+                conversationListEl.innerHTML = '';
+                convos.forEach(convo => {
+                    displayConversation(convo);
+                });
+            });
+    }
+
+    function sendMessage() {
+        const content = messageInput.value.trim();
+        if (content && currentConversation) {
+            socket.emit('sendMessage', {
+                conversationId: currentConversation._id,
+                content: content
+            });
+            messageInput.value = '';
+        }
+    }
+
+    function handleUserSearch(e) {
+        const query = e.target.value;
+        if (query.length < 2) {
+            userSearchResultsEl.innerHTML = '';
+            return;
+        }
+        fetch(`/api/users/search?q=${query}`)
+            .then(res => res.json())
+            .then(users => {
+                userSearchResultsEl.innerHTML = '';
+                users.forEach(user => {
+                    const div = document.createElement('div');
+                    div.className = 'search-result-item';
+                    div.textContent = `${user.displayName} (${user.sixDigitId})`;
+                    div.onclick = () => addUserToGroup(user);
+                    userSearchResultsEl.appendChild(div);
+                });
+            });
+    }
+    
+    function handleOneOnOneSearch(e) {
+        const query = e.target.value;
+        if (query.length < 2) {
+            oneOnOneSearchResultsEl.innerHTML = '';
+            return;
+        }
+        fetch(`/api/users/search?q=${query}`)
+            .then(res => res.json())
+            .then(users => {
+                oneOnOneSearchResultsEl.innerHTML = '';
+                users.forEach(user => {
+                    const div = document.createElement('div');
+                    div.className = 'search-result-item';
+                    div.textContent = `${user.displayName} (${user.sixDigitId})`;
+                    div.onclick = () => startOneOnOneChat(user._id);
+                    oneOnOneSearchResultsEl.appendChild(div);
+                });
+            });
+    }
+    
+    function startOneOnOneChat(userId) {
+        fetch('/api/conversations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ memberIds: [userId] })
+        })
+        .then(res => res.json())
+        .then(conversation => {
+            newChatModal.style.display = 'none';
+            oneOnOneSearchInput.value = '';
+            oneOnOneSearchResultsEl.innerHTML = '';
+            loadConversations();
+            openChat(conversation);
+        });
+    }
+
+    function addUserToGroup(user) {
+        if (!groupMembers.has(user._id)) {
+            groupMembers.set(user._id, user);
+            renderGroupMembers();
+        }
+        userSearchInput.value = '';
+        userSearchResultsEl.innerHTML = '';
+    }
+
+    function removeGroupMember(userId) {
+        groupMembers.delete(userId);
+        renderGroupMembers();
+    }
+
+    function handleCreateGroup() {
+        const groupName = groupNameInput.value.trim();
+        if (!groupName || groupMembers.size === 0) {
+            alert('Please provide a group name and add at least one member.');
+            return;
+        }
+
+        const memberIds = Array.from(groupMembers.keys());
+        fetch('/api/conversations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ memberIds, groupName })
+        })
+        .then(res => res.json())
+        .then(conversation => {
+            createGroupModal.style.display = 'none';
+            resetGroupForm();
+            socket.emit('joinNewGroup', conversation._id);
+            loadConversations();
+            openChat(conversation);
+        });
+    }
+
+    function openChat(conversation) {
+        currentConversation = conversation;
+        
+        // Highlight active conversation in the list
+        document.querySelectorAll('.conversation-item').forEach(item => {
+            item.classList.toggle('active', item.dataset.convoId === conversation._id);
+        });
+
+        const chatName = conversation.isGroup 
+            ? conversation.groupName 
+            : conversation.members.find(m => m._id !== currentUser._id).displayName;
+        chattingWithEl.textContent = chatName;
+
+        messageList.innerHTML = '';
+        fetch(`/api/conversations/${conversation._id}/messages`)
+            .then(res => res.json())
+            .then(messages => {
+                messages.forEach(displayMessage);
+                chatPlaceholder.style.display = 'none';
+                chatWindow.style.display = 'flex';
+            });
+    }
+
+    // --- UI Helper Functions ---
+    function displayConversation(convo) {
+        const div = document.createElement('div');
+        div.className = 'conversation-item';
+        div.dataset.convoId = convo._id;
+
+        const otherMembers = convo.members.filter(m => m._id !== currentUser._id);
+        const name = convo.isGroup ? convo.groupName : otherMembers[0]?.displayName || 'Unknown User';
+        const avatarInitial = name.charAt(0).toUpperCase();
+        
+        let lastMessageText = 'No messages yet';
+        if (convo.lastMessage) {
+            const sender = convo.lastMessage.sender._id === currentUser._id ? 'You' : convo.lastMessage.sender.displayName;
+            lastMessageText = `${sender}: ${convo.lastMessage.content}`;
+        }
+        
+        div.innerHTML = `
+            <div class="convo-avatar">${avatarInitial}</div>
+            <div class="convo-details">
+                <div class="convo-name">${name}</div>
+                <div class="convo-last-message">${lastMessageText}</div>
+            </div>
+        `;
+        div.addEventListener('click', () => openChat(convo));
+        conversationListEl.appendChild(div);
+    }
+
+    function displayMessage(message) {
+        const div = document.createElement('div');
+        div.className = 'message';
+        div.classList.add(message.sender._id === currentUser._id ? 'sent' : 'received');
+        
+        let senderName = '';
+        if (currentConversation.isGroup && message.sender._id !== currentUser._id) {
+            senderName = `<div class="message-sender-name">${message.sender.displayName}</div>`;
+        }
+
+        div.innerHTML = `${senderName}<div>${message.content}</div>`;
+        messageList.appendChild(div);
+        messageList.scrollTop = messageList.scrollHeight;
+    }
+
+    function renderGroupMembers() {
+        groupMembersEl.innerHTML = '';
+        groupMembers.forEach(user => {
+            const tag = document.createElement('div');
+            tag.className = 'member-tag';
+            tag.textContent = user.displayName;
+            const removeBtn = document.createElement('button');
+            removeBtn.className = 'remove-member-btn';
+            removeBtn.innerHTML = '&times;';
+            removeBtn.onclick = () => removeGroupMember(user._id);
+            tag.appendChild(removeBtn);
+            groupMembersEl.appendChild(tag);
+        });
+    }
+    
+    function resetGroupForm() {
+        groupNameInput.value = '';
+        userSearchInput.value = '';
+        userSearchResultsEl.innerHTML = '';
+        groupMembers.clear();
+        renderGroupMembers();
+    }
+
+    function debounce(func, delay) {
+        let timeout;
+        return function(...args) {
+            clearTimeout(timeout);
+            timeout = setTimeout(() => func.apply(this, args), delay);
+        };
+    }
+});
+
